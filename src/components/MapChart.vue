@@ -5,8 +5,6 @@ import { useMapDrill } from '../composables/useMapDrill'
 import type { RegionLevel } from '../types'
 // @ts-ignore
 import provinceData from '../assets/map/dao.geojson?raw'
-// @ts-ignore
-import cityData from '../assets/map/fu.geojson?raw'
 
 // Props
 interface Props {
@@ -24,8 +22,8 @@ const props = withDefaults(defineProps<Props>(), {
 // Emits
 const emit = defineEmits<{
   (e: 'regionClick', data: { name: string; adcode: string; level: RegionLevel }): void
-  (e: 'drillDown', adcode: string, name: string): void
-  (e: 'drillUp'): void
+  (e: 'drillDown', adcode: string, name: string, level: RegionLevel): void
+  (e: 'drillUp', data?: { name: string; level: RegionLevel }): void
 }>()
 
 // DOM ref
@@ -35,9 +33,12 @@ let chartInstance: echarts.ECharts | null = null
 // Drill composable
 const {
   currentLevel,
+  currentAdcode,
+  currentName,
   canDrillUp,
   breadcrumbs,
   maxDepth,
+  getDrillLevel,
   drillDown,
   drillUp,
   drillTo,
@@ -48,9 +49,37 @@ const {
 const isLoading = ref(false)
 const currentMap = ref(props.initialMap)
 
-// GeoJSON data caches - parse imported raw JSON
+// Data caches
+const geoJsonCache = new Map<string, any>()
+
+// Province-level GeoJSON from dao.geojson (used for initial national view)
 const provinceGeoJson = typeof provinceData === 'string' ? JSON.parse(provinceData) : provinceData
-const cityGeoJson = typeof cityData === 'string' ? JSON.parse(cityData) : cityData
+
+// Base path for public assets
+const BASE_PATH = '/2D-Chunghwa'
+
+// Fetch GeoJSON for a specific region from province/ or citys/ directory
+async function fetchRegionGeoJson(name: string, level: 'province' | 'city'): Promise<any> {
+  const cacheKey = `${level}/${name}`
+  if (geoJsonCache.has(cacheKey)) {
+    return geoJsonCache.get(cacheKey)
+  }
+  
+  try {
+    const dir = level === 'province' ? 'province' : 'citys'
+    const response = await fetch(`${BASE_PATH}/${dir}/${name}.json`)
+    if (!response.ok) {
+      console.error(`Failed to fetch ${dir}/${name}.json: ${response.status}`)
+      return null
+    }
+    const data = await response.json()
+    geoJsonCache.set(cacheKey, data)
+    return data
+  } catch (error) {
+    console.error(`Failed to fetch region GeoJSON for ${name}:`, error)
+    return null
+  }
+}
 
 // Register map to echarts
 function registerMapData(mapName: string, data: any): void {
@@ -68,7 +97,7 @@ function generateMapData(features: any[]): { name: string; value: number; adcode
     const adcode = feature.properties?.adcode || feature.id
     const level = getLevelFromFeature(feature)
     return {
-      name: feature.properties?.name || feature.properties?.fullname || feature.properties?.city || feature.properties?.district || '未知',
+      name: feature.properties?.name || feature.properties?.fullname || '未知',
       value: Math.floor(Math.random() * 1000),
       adcode: String(adcode),
       level: level
@@ -77,46 +106,44 @@ function generateMapData(features: any[]): { name: string; value: number; adcode
 }
 
 // Get map config
-function getMapOption(mapName: string) {
+function getMapOption(mapName: string, geoJson: any) {
   let features: any[] = []
   let currentMapLevel: RegionLevel = 'province'
   let center: [number, number] = [105, 36]
   let zoom = 1.2
   
-  // Get features based on current map
-  if (mapName === 'china' || mapName === 'province') {
-    // Show all provinces
-    if (provinceGeoJson && provinceGeoJson.features) {
-      features = provinceGeoJson.features.filter((f: any) => f.properties.level === 'province')
-    }
+  if (geoJson && geoJson.features) {
+    features = geoJson.features
+  }
+  
+  // Determine level and center based on map context
+  if (mapName === 'china') {
     currentMapLevel = 'province'
     center = [105, 36]
     zoom = 1.2
-  } else if (mapName.length === 6) {
-    // Show cities/districts for the province
-    const parentAdcode = mapName.substring(0, 2) + '0000'
-    if (cityGeoJson && cityGeoJson.features) {
-      const cities = cityGeoJson.features.filter((f: any) => {
-        const props = f.properties
-        // 直辖市特殊处理
-        if (['110000', '120000', '310000', '500000'].includes(parentAdcode)) {
-          // 直辖市显示区县
-          return props.parent?.adcode === parseInt(parentAdcode) && props.level === 'district'
-        }
-        // 其他省份显示市级
-        return props.parent?.adcode === parseInt(parentAdcode) && props.level === 'city'
-      })
-      features = cities
-      
-      // Get center from the first feature's centroid
-      if (features.length > 0 && features[0].properties?.centroid) {
-        center = features[0].properties.centroid
-      } else if (features.length > 0 && features[0].properties?.center) {
-        center = features[0].properties.center
+  } else {
+    // For province/city level, get center from first feature
+    if (features.length > 0) {
+      const firstFeature = features[0]
+      if (firstFeature.properties?.centroid) {
+        center = firstFeature.properties.centroid
+      } else if (firstFeature.properties?.center) {
+        center = firstFeature.properties.center
       }
-      currentMapLevel = ['110000', '120000', '310000', '500000'].includes(parentAdcode) ? 'district' : 'city'
-      zoom = 1.5
     }
+    
+    // Determine level from feature properties
+    if (features.length > 0) {
+      const firstLevel = features[0].properties?.level
+      if (firstLevel === 'district') {
+        currentMapLevel = 'district'
+      } else if (firstLevel === 'city') {
+        currentMapLevel = 'city'
+      } else {
+        currentMapLevel = 'province'
+      }
+    }
+    zoom = 1.5
   }
   
   const formattedData = generateMapData(features)
@@ -156,7 +183,7 @@ function getMapOption(mapName: string) {
       zoom: zoom,
       center: center,
       label: {
-        show: false  // Hide labels by default for cleaner look
+        show: false
       },
       itemStyle: {
         areaColor: {
@@ -262,19 +289,13 @@ async function initChart() {
 
   chartInstance = echarts.init(chartContainer.value, null, { height: 'auto', width: 'auto' })
   
-  const handledMapName = currentMap.value === 'china' ? 'province' : currentMap.value
-  
   try {
     isLoading.value = true
     
-    // Use local data
-    if (handledMapName === 'province') {
-      registerMapData('province', provinceGeoJson)
-    } else {
-      registerMapData(handledMapName, cityGeoJson)
-    }
-    
-    const option = getMapOption(handledMapName)
+    // Use dao.geojson for initial national view (has all 35 province features)
+    // china.json only has 1 feature (whole country), not useful for province clicking
+    registerMapData('china', provinceGeoJson)
+    const option = getMapOption('china', provinceGeoJson)
     chartInstance.setOption(option)
     
     // Add click handler
@@ -296,32 +317,58 @@ function handleMapClick(params: any) {
   
   if (!adcode) return
   
+  if (currentLevel.value === 'district') {
+    emit('regionClick', { name, adcode, level })
+    return
+  }
+  
+  // Skip country-level click (中华人民共和国 adcode=100000)
+  if (level === 'country' || adcode === '100000') {
+    emit('regionClick', { name, adcode, level })
+    return
+  }
+  
   const nextLevelMax = maxDepth(adcode)
   
   emit('regionClick', { name, adcode, level })
   
-  // Can drill further
   if (currentLevel.value !== nextLevelMax) {
-    drillDown(adcode, name, level)
-    
-    // Load next level map
-    loadDrillMap(adcode, name)
+    const newLevel = getDrillLevel(adcode, currentLevel.value)
+    drillDown(adcode, name, newLevel)
+    loadDrillMap(adcode, name, newLevel)
   }
 }
 
-async function loadDrillMap(adcode: string, name: string) {
+async function loadDrillMap(adcode: string, name: string, targetLevel: RegionLevel) {
   try {
     isLoading.value = true
-    const nextMapName = adcode
     
-    // Use local data
-    registerMapData(nextMapName, cityGeoJson)
-    currentMap.value = nextMapName
+    // Determine the directory based on the level we're DRILLING INTO
+    let dir: 'province' | 'city'
+    if (targetLevel === 'city') {
+      // Drilling from province → city: province/{name}.json contains cities
+      dir = 'province'
+    } else {
+      // Drilling from city → district: citys/{name}.json contains districts
+      dir = 'city'
+    }
     
-    const option = getMapOption(nextMapName)
+    // Fetch the GeoJSON for this region
+    const geoJson = await fetchRegionGeoJson(name, dir)
+    
+    if (!geoJson || !geoJson.features || geoJson.features.length === 0) {
+      console.warn(`No data found for ${name}`)
+      return
+    }
+    
+    // Register the map with the region's adcode as the map name
+    registerMapData(adcode, geoJson)
+    currentMap.value = adcode
+    
+    const option = getMapOption(adcode, geoJson)
     chartInstance?.setOption(option, true)
     
-    emit('drillDown', adcode, name)
+    emit('drillDown', adcode, name, targetLevel)
   } catch (error) {
     console.error('Failed to load drill map:', error)
   } finally {
@@ -340,20 +387,25 @@ async function handleBack() {
     isLoading.value = true
     
     if (previous.adcode === '') {
-      // Go back to province level
-      registerMapData('province', provinceGeoJson)
+      // Go back to china level - use dao.geojson province data
+      registerMapData('china', provinceGeoJson)
       currentMap.value = 'china'
-      const option = getMapOption('province')
+      const option = getMapOption('china', provinceGeoJson)
       chartInstance?.setOption(option, true)
     } else {
-      // Go back to previous province/city
-      registerMapData(previous.adcode, cityGeoJson)
-      currentMap.value = previous.adcode
-      const option = getMapOption(previous.adcode)
-      chartInstance?.setOption(option, true)
+      // Go back to previous level - fetch its data again
+      const dir = previous.level === 'city' ? 'province' : 'city'
+      const geoJson = await fetchRegionGeoJson(previous.name, dir as 'province' | 'city')
+      
+      if (geoJson && geoJson.features && geoJson.features.length > 0) {
+        registerMapData(previous.adcode, geoJson)
+        currentMap.value = previous.adcode
+        const option = getMapOption(previous.adcode, geoJson)
+        chartInstance?.setOption(option, true)
+      }
     }
     
-    emit('drillUp')
+    emit('drillUp', { name: currentName.value || '全国', level: currentLevel.value })
   } catch (error) {
     console.error('Failed to drill up:', error)
   } finally {
@@ -366,15 +418,34 @@ function handleResize() {
   chartInstance?.resize()
 }
 
-// Reset map
+async function handleBreadcrumbClick(targetIndex: number) {
+  drillTo(targetIndex)
+
+  if (currentAdcode.value === '') {
+    registerMapData('china', provinceGeoJson)
+    currentMap.value = 'china'
+    const option = getMapOption('china', provinceGeoJson)
+    chartInstance?.setOption(option, true)
+  } else {
+    const dir = currentLevel.value === 'city' ? 'province' : 'city'
+    const geoJson = await fetchRegionGeoJson(currentName.value, dir as 'province' | 'city')
+    if (geoJson && geoJson.features && geoJson.features.length > 0) {
+      registerMapData(currentAdcode.value, geoJson)
+      currentMap.value = currentAdcode.value
+      const option = getMapOption(currentAdcode.value, geoJson)
+      chartInstance?.setOption(option, true)
+    }
+  }
+
+  emit('drillUp', { name: currentName.value || '全国', level: currentLevel.value })
+}
+
 function handleReset() {
   reset()
   currentMap.value = 'china'
-  // Re-register province data
-  if (provinceGeoJson) {
-    registerMapData('province', provinceGeoJson)
-  }
-  const option = getMapOption('province')
+  
+  registerMapData('china', provinceGeoJson)
+  const option = getMapOption('china', provinceGeoJson)
   chartInstance?.setOption(option, true)
 }
 
@@ -392,35 +463,25 @@ defineExpose({
   isLoading
 })
 
+// Get city count for a province (returns 0 - data fetched dynamically now)
+function getCityCount(_adcode: string): number {
+  return 0
+}
+
 // Load a specific province
-function loadProvince(adcode: string, _name: string) {
+async function loadProvince(adcode: string, name: string) {
   reset()
   currentMap.value = adcode
   
-  // Register and load the province map
   if (chartInstance) {
-    registerMapData(adcode, cityGeoJson)
-    const option = getMapOption(adcode)
-    chartInstance.setOption(option, true)
-  }
-}
-
-// Get city count for a province
-function getCityCount(adcode: string): number {
-  if (!cityGeoJson || !cityGeoJson.features) return 0
-  
-  const parentAdcode = adcode.substring(0, 2) + '0000'
-  const isMunicipality = ['110000', '120000', '310000', '500000'].includes(parentAdcode)
-  
-  const count = cityGeoJson.features.filter((f: any) => {
-    const props = f.properties
-    if (isMunicipality) {
-      return props.parent?.adcode === parseInt(parentAdcode) && props.level === 'district'
+    const geoJson = await fetchRegionGeoJson(name, 'province')
+    
+    if (geoJson && geoJson.features && geoJson.features.length > 0) {
+      registerMapData(adcode, geoJson)
+      const option = getMapOption(adcode, geoJson)
+      chartInstance.setOption(option, true)
     }
-    return props.parent?.adcode === parseInt(parentAdcode) && props.level === 'city'
-  }).length
-  
-  return count
+  }
 }
 
 // Watch dark mode
@@ -541,7 +602,7 @@ onUnmounted(() => {
         >
           <span
             :class="['breadcrumb-link', { active: index === breadcrumbs.length - 1 }]"
-            @click="() => { if (index < breadcrumbs.length - 1) drillTo(index - 1) }"
+            @click="() => { if (index < breadcrumbs.length - 1) handleBreadcrumbClick(index - 1) }"
           >
             {{ item.name }}
           </span>
@@ -563,6 +624,7 @@ onUnmounted(() => {
 .chart-container {
   width: 100%;
   height: 100%;
+  min-height: 500px;
 }
 
 .loading-overlay {

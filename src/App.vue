@@ -29,6 +29,7 @@ import NavBar from './components/NavBar.vue'
   display: flex;
   flex-direction: column;
   overflow: auto;
+  height: 100%;
 }
 
 /* Page transition */
